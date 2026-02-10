@@ -1,0 +1,16 @@
+services:
+  copilot-cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: "nezhar/copilot-cli:${COPILOT_CONTAINER_VERSION:-latest}"
+  copilot-proxy:
+    build:
+      context: .
+      dockerfile: copilot-proxy/Dockerfile
+    image: "nezhar/copilot-proxy:${COPILOT_CONTAINER_VERSION:-latest}"
+  copilot-datasette:
+    build:
+      context: .
+      dockerfile: copilot-datasette/Dockerfile
+    image: "nezhar/copilot-datasette:${COPILOT_CONTAINER_VERSION:-latest}"

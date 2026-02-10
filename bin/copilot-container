@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+
+set -e
+
+CONFIG_DIR_DEFAULT="${HOME}/.config/copilot-container"
+WORKSPACE_DIR="${PWD}"
+CONFIG_DIR="$CONFIG_DIR_DEFAULT"
+PULL_LATEST=false
+SHELL_MODE=false
+ENABLE_PROXY=false
+ENABLE_DATASETTE=false
+PROXY_DATA_DIR="${COPILOT_PROXY_DATA:-}"
+PROXY_PORT="${COPILOT_PROXY_PORT:-8080}"
+DATASETTE_PORT="${COPILOT_DATASETTE_PORT:-8001}"
+NETWORK_NAME="copilot-network"
+PROXY_CONTAINER_NAME="copilot-proxy"
+DATASETTE_CONTAINER_NAME="copilot-datasette"
+
+show_usage() {
+    cat << 'EOH'
+Usage: copilot-container [OPTIONS] [COMMAND]
+
+Run GitHub Copilot CLI in a containerized environment.
+
+OPTIONS:
+    -w, --workspace <path>  Set workspace directory (default: current directory)
+    -c, --config <path>     Set config directory (default: ~/.config/copilot-container)
+    --proxy                 Enable API logging via forward proxy
+    --proxy-data <path>     Directory for proxy logs (default: ~/.config/copilot-container/proxy)
+    --proxy-port <port>     Proxy listen port (default: 8080)
+    --datasette             Start Datasette web UI for logs (implies --proxy)
+    --datasette-port <port> Datasette port (default: 8001)
+    --pull                  Pull latest image before running
+    --shell                 Drop into container shell instead of starting copilot
+    -h, --help              Show this help message
+
+COMMAND:
+    Any command to pass to copilot (default: interactive mode)
+
+EXAMPLES:
+    copilot-container
+    copilot-container --pull
+    copilot-container -w /path/to/project
+    copilot-container "find bugs in this codebase"
+    copilot-container --shell
+    copilot-container --proxy
+    copilot-container --datasette
+    copilot-container -- --experimental
+
+EOH
+}
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -w|--workspace)
+            WORKSPACE_DIR="$2"
+            shift 2
+            ;;
+        -c|--config)
+            CONFIG_DIR="$2"
+            shift 2
+            ;;
+        --proxy)
+            ENABLE_PROXY=true
+            shift
+            ;;
+        --proxy-data)
+            PROXY_DATA_DIR="$2"
+            shift 2
+            ;;
+        --proxy-port)
+            PROXY_PORT="$2"
+            shift 2
+            ;;
+        --datasette)
+            ENABLE_PROXY=true
+            ENABLE_DATASETTE=true
+            shift
+            ;;
+        --datasette-port)
+            DATASETTE_PORT="$2"
+            shift 2
+            ;;
+        --pull)
+            PULL_LATEST=true
+            shift
+            ;;
+        --shell)
+            SHELL_MODE=true
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h|--help)
+            show_usage
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ -z "$PROXY_DATA_DIR" ]]; then
+    PROXY_DATA_DIR="${CONFIG_DIR}/proxy"
+fi
+PROXY_CERTS_DIR="${PROXY_DATA_DIR}/certs"
+
+mkdir -p "${CONFIG_DIR}"
+
+VERSION="${COPILOT_CONTAINER_VERSION:-latest}"
+IMAGE="${COPILOT_IMAGE:-nezhar/copilot-cli:${VERSION}}"
+PROXY_IMAGE="${COPILOT_PROXY_IMAGE:-nezhar/copilot-proxy:${VERSION}}"
+DATASETTE_IMAGE="${COPILOT_DATASETTE_IMAGE:-nezhar/copilot-datasette:${VERSION}}"
+
+if [[ "$PULL_LATEST" == true ]]; then
+    docker pull "$IMAGE"
+fi
+
+DOCKER_ARGS=(
+    --rm -it
+    -e "USER_UID=$(id -u)"
+    -e "USER_GID=$(id -g)"
+    -e "HOME=/config"
+    -v "${WORKSPACE_DIR}:/workspace"
+    -v "${CONFIG_DIR}:/config"
+)
+
+if [[ "$ENABLE_PROXY" == true ]]; then
+    mkdir -p "${PROXY_DATA_DIR}" "${PROXY_CERTS_DIR}"
+
+    echo "Starting with API logging enabled (forward proxy)"
+
+    docker network create "$NETWORK_NAME" 2>/dev/null || true
+
+    docker run -d --rm \
+        --name "$PROXY_CONTAINER_NAME" \
+        --network "$NETWORK_NAME" \
+        -v "${PROXY_DATA_DIR}:/proxy/logs" \
+        -v "${PROXY_CERTS_DIR}:/proxy/certs" \
+        -e "PROXY_MODE=forward" \
+        -e "PROXY_PORT=${PROXY_PORT}" \
+        "$PROXY_IMAGE" 2>/dev/null || true
+
+    if [[ "$ENABLE_DATASETTE" == true ]]; then
+        docker run -d --rm \
+            --name "$DATASETTE_CONTAINER_NAME" \
+            --network "$NETWORK_NAME" \
+            -p "${DATASETTE_PORT}:8001" \
+            -v "${PROXY_DATA_DIR}:/data" \
+            "$DATASETTE_IMAGE" 2>/dev/null || true
+
+        echo "Datasette available at http://localhost:${DATASETTE_PORT}"
+    fi
+
+    sleep 2
+fi
+
+if [[ "$ENABLE_PROXY" == true ]]; then
+    CA_CERT_PATH=""
+    if [[ -f "${PROXY_CERTS_DIR}/mitmproxy-ca-cert.pem" ]]; then
+        CA_CERT_PATH="/mitmproxy/mitmproxy-ca-cert.pem"
+    elif [[ -f "${PROXY_CERTS_DIR}/mitmproxy-ca.pem" ]]; then
+        CA_CERT_PATH="/mitmproxy/mitmproxy-ca.pem"
+    else
+        echo "Warning: mitmproxy CA cert not found yet in ${PROXY_CERTS_DIR}"
+        echo "         HTTPS requests may fail until the cert is generated."
+    fi
+
+    DOCKER_ARGS+=(
+        --network "$NETWORK_NAME"
+        -e "HTTP_PROXY=http://${PROXY_CONTAINER_NAME}:${PROXY_PORT}"
+        -e "HTTPS_PROXY=http://${PROXY_CONTAINER_NAME}:${PROXY_PORT}"
+        -v "${PROXY_CERTS_DIR}:/mitmproxy:ro"
+    )
+
+    if [[ -n "$CA_CERT_PATH" ]]; then
+        DOCKER_ARGS+=(
+            -e "CURL_CA_BUNDLE=${CA_CERT_PATH}"
+            -e "NODE_EXTRA_CA_CERTS=${CA_CERT_PATH}"
+        )
+    fi
+fi
+
+if [[ "$SHELL_MODE" == true ]]; then
+    docker run "${DOCKER_ARGS[@]}" "$IMAGE" /bin/bash
+else
+    docker run "${DOCKER_ARGS[@]}" "$IMAGE" "$@"
+fi
+
+if [[ "$ENABLE_PROXY" == true ]]; then
+    echo "Proxy services are still running. To stop them, run:"
+    echo "  docker stop $PROXY_CONTAINER_NAME"
+    if [[ "$ENABLE_DATASETTE" == true ]]; then
+        echo "  docker stop $DATASETTE_CONTAINER_NAME"
+    fi
+fi

@@ -1,0 +1,41 @@
+#!/bin/bash
+# Bash completion script for copilot-container
+
+_copilot_container_completion() {
+    local cur prev words cword
+    _init_completion || return
+
+    local flags="
+        --workspace -w
+        --config -c
+        --proxy
+        --proxy-data
+        --proxy-port
+        --datasette
+        --datasette-port
+        --pull
+        --shell
+        --help -h
+    "
+
+    case "$prev" in
+        --workspace|-w|--config|-c|--proxy-data)
+            _filedir -d
+            return 0
+            ;;
+        --proxy-port|--datasette-port)
+            COMPREPLY=($(compgen -W "8001 8080 9090 9001" -- "$cur"))
+            return 0
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "$flags" -- "$cur"))
+        return 0
+    fi
+
+    COMPREPLY=($(compgen -W "$flags" -- "$cur"))
+    return 0
+}
+
+complete -F _copilot_container_completion copilot-container
